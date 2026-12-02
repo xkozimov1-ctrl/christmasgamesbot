@@ -96,6 +96,7 @@ const cardSchema = new mongoose.Schema(
       required: true,
     },
     rarityLabel: { type: String, required: true },
+    collection: { type: String, enum: ["anime", "christmas"] },
     grabName: { type: String, required: true, lowercase: true, trim: true },
     photoFileId: { type: String, default: null },
   },
@@ -646,7 +647,7 @@ bot.command("setspawn", async (ctx) => {
 });
 
 // --- KARTANI /santa <ism> ORQALI TUTIB OLISH VA PROFILGA QO'SHISH ---
-bot.command("santa", async (ctx) => {
+bot.command(["santa", "catch"], async (ctx) => {
   if (!isGroupChat(ctx)) {
     return ctx.reply("Bu buyruq guruh ichida ishlaydi!");
   }
@@ -692,6 +693,7 @@ bot.command("santa", async (ctx) => {
     if (session) counterUpdate.session(session);
     await counterUpdate;
 
+    await featureEvent(chatId, ctx.from.id, "Tutildi", spawnedCard.cardId, session);
     return User.findOneAndUpdate(
       { userId: ctx.from.id, chatId },
       {
@@ -867,6 +869,8 @@ bot.command("gift", async (ctx) => {
     const sender = await User.findOne({ userId: ctx.from.id, chatId }).session(session);
     if (!sender || !removeOneCard(sender, cardId)) return null;
     await sender.save({ session });
+    await featureEvent(chatId, ctx.from.id, "Sovg‘a yuborildi", cardDoc.name, session);
+    await featureEvent(chatId, replyUser.id, "Sovg‘a olindi", cardDoc.name, session);
     return User.findOneAndUpdate(
       { userId: replyUser.id, chatId },
       { $set: { fullName: receiverName }, $push: { cards: {
@@ -970,6 +974,7 @@ bot.command("market", async (ctx) => {
       throw err;
     }
 
+    await notifyWishlist(chatId, cardId, ctx.from.id);
     return ctx.reply(
       `🏷 Karta bozorga qo‘yildi!\n` +
         `• Lot ID: <code>${listing._id}</code>\n` +
@@ -1019,6 +1024,8 @@ bot.command("market", async (ctx) => {
         },
         { upsert: true, session: session || undefined }
       );
+      await featureEvent(chatId, ctx.from.id, "Bozor xaridi", `${listing.cardName} · −${listing.price} coin`, session);
+      await featureEvent(chatId, listing.sellerId, "Bozor savdosi", `${listing.cardName} · +${listing.price} coin`, session);
       result = { type: "sold", listing: listing.toObject(), buyer: buyerDoc.toObject() };
     });
 
@@ -1157,7 +1164,7 @@ bot.start(async (ctx) => {
 
 const PROFILE_PAGE_SIZE = 6;
 
-async function loadChristmasProfile(ctx, ownerId, requestedPage, selectedCard) {
+async function loadChristmasProfile(ctx, ownerId, requestedPage, selectedCard, filter = "all") {
   const user = await User.findOne({ userId: ownerId, chatId: ctx.chat.id }).lean();
   const grouped = new Map();
   for (const owned of user?.cards ?? []) {
@@ -1171,22 +1178,33 @@ async function loadChristmasProfile(ctx, ownerId, requestedPage, selectedCard) {
     grouped.set(item.id, item);
   }
 
-  const cards = [...grouped.values()];
+  const [favorite, collection] = await Promise.all([
+    Feature.findOne(playerKey(ctx.chat.id, ownerId, "favorite", "cover")).lean(),
+    grouped.size ? CardModel.find().select("collection cardId name rarityKey photoFileId").lean() : [],
+  ]);
+  const catalog = new Map(collection.map((card) => [card.cardId, card]));
+  const cards = [...grouped.values()].filter((item) => {
+    if (filter === "all") return true;
+    const card = catalog.get(item.id);
+    return card ? card.rarityKey === filter : item.rarity === RARITIES[filter].label;
+  });
+  const favoriteId = favorite?.data?.cardId;
+  cards.sort((a, b) => Number(b.id === favoriteId) - Number(a.id === favoriteId));
   const pages = Math.max(1, Math.ceil(cards.length / PROFILE_PAGE_SIZE));
   const page = Math.min(requestedPage, pages - 1);
   const first = page * PROFILE_PAGE_SIZE;
   const visible = cards.slice(first, first + PROFILE_PAGE_SIZE);
-  const photos = await CardModel.find({
-    cardId: { $in: visible.map((item) => item.id) },
-    photoFileId: { $type: "string", $ne: "" },
-  }).select("cardId photoFileId").lean();
-  const images = new Map(photos.map((card) => [card.cardId, card.photoFileId]));
+  const images = new Map(visible.map((item) => [item.id, catalog.get(item.id)?.photoFileId]).filter(([, image]) => image));
   const chosen = visible[selectedCard];
   const cover = chosen && images.has(chosen.id) ? chosen : visible.find((item) => images.has(item.id));
 
+  const completed = ["anime", "christmas"].some((name) => {
+    const set = collection.filter((card) => collectionOf(card) === name);
+    return set.length > 0 && set.every((card) => grouped.has(card.cardId));
+  });
   const title = escapeHtml(String(user?.fullName || getFullName(ctx.from)).slice(0, 60));
   const lines = [
-    `🎄 <b>${title} · Rojdestvo profili</b>`,
+    `${completed ? "🏅 ❄️" : "🎄"} <b>${title} · Rojdestvo profili</b>`,
     `💰 ${user?.coins ?? 0} coin · 💬 ${user?.dailyMsgs ?? 0} xabar · 🃏 ${cards.length} xil karta`,
     "",
     ...visible.map((item, i) => {
@@ -1195,23 +1213,23 @@ async function loadChristmasProfile(ctx, ownerId, requestedPage, selectedCard) {
       return `${cover?.id === item.id ? "❄️" : "•"} ${first + i + 1}. <b>${name}</b> ×${item.count}${rarity}`;
     }),
   ];
-  if (!visible.length) lines.push("Hali kartalaringiz yo‘q.");
+  if (!visible.length) lines.push(filter === "all" ? "Hali kartalaringiz yo‘q." : "Bu toifada kartangiz yo‘q.");
   else if (!cover) lines.push("Bu sahifadagi kartalarning rasmi mavjud emas.");
 
-  const noop = `cgpf:${ownerId}:page`;
+  const prefix = "cgco:" + ownerId + ":" + filter + ":";
+  const noop = prefix + "page";
   const nav = [
-    Markup.button.callback("⬅️", page > 0 ? `cgpf:${ownerId}:${page - 1}` : noop),
-    Markup.button.callback(`${page + 1}/${pages}`, noop),
-    Markup.button.callback("➡️", page + 1 < pages ? `cgpf:${ownerId}:${page + 1}` : noop),
+    Markup.button.callback("⬅️", page > 0 ? prefix + (page - 1) : noop),
+    Markup.button.callback((page + 1) + "/" + pages, noop),
+    Markup.button.callback("➡️", page + 1 < pages ? prefix + (page + 1) : noop),
   ];
-  const cardButtons = visible.flatMap((item, i) =>
-    images.has(item.id)
-      ? [Markup.button.callback(`${cover?.id === item.id ? "❄️ " : ""}${first + i + 1}`, `cgpf:${ownerId}:${page}:${i}`)]
-      : []
-  );
+  const cardButtons = visible.flatMap((item, i) => images.has(item.id)
+    ? [Markup.button.callback((cover?.id === item.id ? "❄️ " : "") + (first + i + 1), prefix + page + ":" + i)]
+    : []);
   const rows = [];
   if (cardButtons.length > 1) rows.push(cardButtons);
   if (pages > 1) rows.push(nav);
+  rows.push([Markup.button.callback("🔎 " + (RARITIES[filter]?.label ?? "Barcha kartalar"), prefix + "filters")]);
   return {
     photo: cover && images.get(cover.id),
     caption: lines.join("\n"),
@@ -1240,16 +1258,25 @@ bot.command("christmas", async (ctx) => {
   await sendChristmasProfile(ctx, profile);
 });
 
-bot.action(/^cgpf:(\d+):(page|\d+)(?::([0-5]))?$/, async (ctx) => {
+bot.action(/^cgco:(\d+):(all|common|uncommon|rare|legendary|limited|mythic):(page|filters|\d+)(?::([0-5]))?$/, async (ctx) => {
   const ownerId = Number(ctx.match[1]);
   if (ctx.from?.id !== ownerId) {
     return ctx.answerCbQuery("O‘z profilingizni /christmas orqali oching.");
   }
 
   await ctx.answerCbQuery();
-  if (ctx.match[2] === "page" || !isGroupChat(ctx)) return;
-
-  const profile = await loadChristmasProfile(ctx, ownerId, Number(ctx.match[2]), Number(ctx.match[3]));
+  const [, , filter, target, selected] = ctx.match;
+  if (target === "page" || !isGroupChat(ctx)) return;
+  if (target === "filters") {
+    const choices = [["all", "Hammasi"], ...Object.entries(RARITIES).map(([key, rarity]) => [key, rarity.label])];
+    const buttons = choices.map(([key, label]) => Markup.button.callback(label, "cgco:" + ownerId + ":" + key + ":0"));
+    await ctx.editMessageReplyMarkup(Markup.inlineKeyboard([
+      buttons.slice(0, 2), buttons.slice(2, 4), buttons.slice(4, 6), buttons.slice(6),
+      [Markup.button.callback("↩️ Profilga", "cgco:" + ownerId + ":" + filter + ":0")],
+    ]).reply_markup);
+    return;
+  }
+  const profile = await loadChristmasProfile(ctx, ownerId, Number(target), Number(selected), filter);
   const message = ctx.callbackQuery.message;
   const hadPhoto = Boolean(message?.photo?.length);
   try {
@@ -1563,6 +1590,8 @@ bot.action(/^trade_accept:([a-f0-9]{24})$/, async (ctx) => {
     targetDoc.cards.push({ cardId: fromCard.cardId, cardName: fromCard.name, rarity: fromCard.rarityLabel });
     await senderDoc.save({ session });
     await targetDoc.save({ session });
+    await featureEvent(pending.chatId, pending.fromUserId, "Almashildi", toCard.cardId, session);
+    await featureEvent(pending.chatId, pending.toUserId, "Almashildi", fromCard.cardId, session);
     pending.status = "accepted";
     await pending.save({ session });
     return { senderDoc, targetDoc, fromCard, toCard };
@@ -1807,7 +1836,8 @@ bot.action(/^adm:editcard:([a-z0-9_]+)$/, async (ctx) => {
       `Masalan:\n` +
       `• <code>name Sehrli Rudolf</code>\n` +
       `• <code>rarity mythic</code>\n` +
-      `• <code>grabName rudolf_pro</code>\n\n` +
+      `• <code>grabName rudolf_pro</code>\n` +
+      `• <code>collection anime</code> yoki <code>collection christmas</code>\n\n` +
       `Yoki yangi rasm yuborsangiz, karta rasmi yangilanadi (bekor qilish: <code>/cancel</code>).`,
     { parse_mode: "HTML" }
   );
@@ -2216,6 +2246,8 @@ bot.on("message", async (ctx, next) => {
           }
           cardDoc.rarityKey = rKey;
           cardDoc.rarityLabel = RARITIES[rKey].label;
+        } else if (prop === "collection" && ["anime", "christmas"].includes(val.toLowerCase())) {
+          cardDoc.collection = val.toLowerCase();
         } else if (prop === "grabname") {
           cardDoc.grabName = val.toLowerCase();
         } else {
@@ -2533,14 +2565,23 @@ bot.on("message", async (ctx, next) => {
   }
 
   const cfg = await getConfig();
-  const effectiveSpawnEvery = getEffectiveSpawnEvery(cfg, counter);
+  const snowstorm = !hasActiveSpawn && await Feature.exists({
+    ...groupKey(chatId, "snowstorm", "event"), endsAt: { $gt: new Date() },
+  });
+  const interval = getEffectiveSpawnEvery(cfg, counter);
+  const effectiveSpawnEvery = snowstorm ? Math.max(1, Math.ceil(interval / 2)) : interval;
 
   if (!hasActiveSpawn && counter.spawnCount >= effectiveSpawnEvery) {
     counter.spawnCount = 0;
     await counter.save();
 
     try {
-      if (claimed.modifiedCount) await triggerSpawnInChat(chatId);
+      if (claimed.modifiedCount) {
+        const seasonal = snowstorm && Math.random() < 0.25
+          ? randomItem((await getAllCards()).filter((card) => collectionOf(card) === "christmas" && card.rarityKey === "limited"))
+          : null;
+        await triggerSpawnInChat(chatId, seasonal || null);
+      }
     } catch (err) {
       logError("autoSpawn", err);
     }
@@ -2645,6 +2686,12 @@ bot.catch((err, ctx) => {
 async function registerBotCommands() {
   try {
     await bot.telegram.setMyCommands([
+      { command: "favorite", description: "Profil muqovasini tanlash" },
+      { command: "findcard", description: "Katalogdan karta qidirish" },
+      { command: "gamehelp", description: "Barcha o‘yin buyruqlari" },
+      { command: "album", description: "Kolleksiya albomi" },
+      { command: "quests", description: "Haftalik topshiriqlar" },
+      { command: "auction", description: "Karta auksionlari" },
       { command: "christmas", description: "Rojdestvo profili va kartalar" },
       { command: "santa", description: "Paydo bo‘lgan kartani tutib olish (<ism>)" },
       { command: "cards", description: "Barcha kartalar katalogi" },
@@ -2664,10 +2711,511 @@ async function registerBotCommands() {
   }
 }
 
+const featureSchema = new mongoose.Schema({
+  chatId: Number,
+  userId: Number,
+  kind: String,
+  key: String,
+  data: mongoose.Schema.Types.Mixed,
+  endsAt: Date,
+}, { timestamps: true });
+featureSchema.index({ chatId: 1, userId: 1, kind: 1, key: 1 }, { unique: true });
+featureSchema.index({ kind: 1, endsAt: 1 });
+const Feature = mongoose.model("ChristmasFeature", featureSchema);
+const groupKey = (chatId, kind, key) => ({ chatId, userId: 0, kind, key });
+const playerKey = (chatId, userId, kind, key) => ({ chatId, userId, kind, key });
+const weekKey = () => String(Math.floor((Date.now() + 5 * 3600000 + 3 * 86400000) / 604800000));
+const safeText = (value, max = 65) => escapeHtml(String(value ?? "").slice(0, max));
+const inventoryCard = (card) => ({ cardId: card.cardId, cardName: card.name, rarity: card.rarityLabel });
+const featureReply = (ctx, text) => replyLong(ctx, text, { parse_mode: "HTML" });
+const argsOf = (ctx) => ctx.message.text.trim().split(/\s+/).slice(1);
+const player = (ctx) => ({ chatId: ctx.chat.id, userId: ctx.from.id });
+const normalizeAnswer = (v) => String(v ?? "").normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+const num = (v, max = 100000) => /^\d+$/.test(v ?? "") && Number.isSafeInteger(Number(v)) && Number(v) > 0 && Number(v) <= max ? Number(v) : 0;
+
+function inGame(command, handler) {
+  bot.command(command, async (ctx) => {
+    if (!isGroupChat(ctx) || !ctx.from || ctx.from.is_bot) return ctx.reply("Bu buyruq o‘yin guruhida ishlaydi.");
+    return handler(ctx, argsOf(ctx), player(ctx));
+  });
+}
+
+function collectionOf(card) {
+  if (card.collection) return card.collection;
+  return /(?:alya|alisa|makima|hinata|miku|nezuko|sailor.?moon|usagi)/i.test(`${card.cardId} ${card.name}`)
+    ? "anime" : "christmas";
+}
+
+async function featureEvent(chatId, userId, action, detail, session) {
+  await new Feature({
+    chatId, userId, kind: "history", key: new mongoose.Types.ObjectId().toHexString(),
+    data: { action, detail, week: weekKey() },
+  }).save({ session });
+}
+
+async function notifyWishlist(chatId, cardId, sellerId) {
+  try {
+    const wishes = await Feature.find({ chatId, kind: "wishlist", "data.ids": cardId, userId: { $ne: sellerId } }).limit(20).lean();
+    if (!wishes.length) return;
+    const mentions = wishes.map(({ userId }) => `<a href="tg://user?id=${userId}">⭐</a>`).join(" ");
+    await bot.telegram.sendMessage(chatId, `${mentions} Istaklar ro‘yxatidagi <b>${safeText(cardId)}</b> bozorga qo‘yildi. /market`, { parse_mode: "HTML" });
+  } catch (err) { logError("wishlist", err); }
+}
+
+inGame("wishlist", async (ctx, [action, id], { chatId, userId }) => {
+  const key = playerKey(chatId, userId, "wishlist", "cards");
+  if (action === "add" || action === "remove") {
+    if (!id) return ctx.reply("/wishlist add karta_id yoki /wishlist remove karta_id");
+    const cardId = id.toLowerCase();
+    if (action === "remove") {
+      await Feature.updateOne(key, { $pull: { "data.ids": cardId } });
+      return ctx.reply("Istak ro‘yxatidan olib tashlandi.");
+    }
+    if (!await getCardById(cardId)) return ctx.reply("Karta topilmadi. /cards");
+    try {
+      await Feature.updateOne(key, { $setOnInsert: { data: { ids: [] } } }, { upsert: true });
+    } catch (err) {
+      if (err.code !== 11000) throw err;
+    }
+    const result = await Feature.updateOne(
+      { ...key, $or: [{ "data.ids.2": { $exists: false } }, { "data.ids": cardId }] },
+      { $addToSet: { "data.ids": cardId } }
+    );
+    return ctx.reply(result.matchedCount ? "Istak ro‘yxatiga qo‘shildi." : "Istak ro‘yxatida 3 ta karta bor.");
+  }
+  const ids = (await Feature.findOne(key).lean())?.data?.ids ?? [];
+  await featureReply(ctx, ["⭐ Istaklar", ...ids.map((id) => safeText(id)), "", "/wishlist add karta_id", "/wishlist remove karta_id"].join("\n"));
+
+});
+
+async function sendCollectionPhotos(ctx, cards) {
+  const photos = cards.filter((card) => card.photoFileId).map((card) => ({
+    type: "photo", media: card.photoFileId, caption: String(card.name).slice(0, 100),
+  }));
+  if (!photos.length) return;
+  if (photos.length > 1) {
+    try { await ctx.replyWithMediaGroup(photos); return; }
+    catch (err) {
+      logError("collectionAlbum", err);
+      if ((err.response?.error_code ?? err.code) !== 400) throw err;
+    }
+  }
+  for (const photo of photos) {
+    try { await ctx.replyWithPhoto(photo.media, { caption: photo.caption }); }
+    catch (err) { logError("collectionPhoto", err); }
+  }
+
+}
+
+inGame("album", async (ctx, [filter = "all", rawPage], { chatId, userId }) => {
+  const allowed = ["all", "anime", "christmas", ...Object.keys(RARITIES)];
+  if (!allowed.includes(filter)) return ctx.reply(`/album ${allowed.join(" | ")} [sahifa]`);
+  const [catalog, user] = await Promise.all([getAllCards(), User.findOne({ chatId, userId }).lean()]);
+  const owned = new Set((user?.cards ?? []).map((item) => item.cardId));
+  const filtered = catalog.filter((card) => filter === "all" || filter === collectionOf(card) || filter === card.rarityKey);
+  const total = Math.max(1, Math.ceil(filtered.length / 6));
+  const page = Math.min(num(rawPage) || 1, total);
+  const cards = filtered.slice((page - 1) * 6, page * 6);
+  const sets = ["anime", "christmas"].map((name) => {
+    const list = catalog.filter((card) => collectionOf(card) === name);
+    const collected = list.filter((card) => owned.has(card.cardId)).length;
+    return `${list.length && collected === list.length ? "🏅" : "▫️"} ${name === "anime" ? "Anime Christmas" : "Christmas"}: ${collected}/${list.length}`;
+  });
+  await featureReply(ctx, [`📖 Albom • ${page}/${total}`, ...sets, "",
+    ...cards.map((card) => owned.has(card.cardId)
+      ? `✅ <b>${safeText(card.name)}</b> · ${safeText(card.rarityLabel)}`
+      : `👤 Topilmagan karta · ${safeText(card.rarityLabel)}`),
+    "", `/album ${filter} ${page < total ? page + 1 : 1}`].join("\n"));
+  await sendCollectionPhotos(ctx, cards.filter((card) => owned.has(card.cardId)));
+});
+
+inGame("showcase", async (ctx, args, { chatId, userId }) => {
+  const key = playerKey(chatId, userId, "showcase", "cards");
+  const user = await User.findOne({ chatId, userId }).lean();
+  const owned = new Set((user?.cards ?? []).map((item) => item.cardId));
+  if (args.length) {
+    const ids = [...new Set(args.map((arg) => arg.toLowerCase()))];
+    if (ids.length > 3 || ids.some((id) => !owned.has(id))) return ctx.reply("O‘zingdagi 3 tagacha kartani yoz: /showcase karta_id ...");
+    await Feature.updateOne(key, { $set: { data: ids } }, { upsert: true });
+  }
+  const saved = await Feature.findOne(key).lean();
+  const ids = (saved?.data ?? []).filter((id) => owned.has(id));
+  if (!ids.length) return ctx.reply("Sevimli kartalaringni belgilash: /showcase karta_id karta_id");
+  const cards = await CardModel.find({ cardId: { $in: ids } }).lean();
+  await featureReply(ctx, `🖼 <b>Sevimli kartalar</b>\n${cards.map((card) => safeText(card.name)).join("\n")}`);
+  await sendCollectionPhotos(ctx, cards);
+});
+
+inGame("history", async (ctx, _, { chatId, userId }) => {
+  const rows = await Feature.find({ chatId, userId, kind: "history" }).sort({ createdAt: -1 }).limit(12).lean();
+  await featureReply(ctx, ["📜 <b>Oxirgi amallar</b>", ...(rows.length ? rows.map((r) =>
+    `• ${safeText(r.data.action)} — ${safeText(r.data.detail, 140)}`) : ["Hali amal qayd etilmagan."])].join("\n"));
+});
+
+inGame("collectors", async (ctx, _, { chatId }) => {
+  const [users, catalog] = await Promise.all([
+    User.find({ chatId, "cards.0": { $exists: true } }).select("fullName userId cards.cardId").lean(),
+    getAllCards(),
+  ]);
+  const sets = ["anime", "christmas"].map((name) => catalog.filter((c) => collectionOf(c) === name));
+  const rows = users.map((user) => {
+    const owned = new Set(user.cards.map((c) => c.cardId));
+    return { user, count: owned.size, sets: sets.filter((cards) => cards.length && cards.every((c) => owned.has(c.cardId))).length };
+  }).sort((a, b) => b.count - a.count || b.sets - a.sets || a.user.userId - b.user.userId);
+  await featureReply(ctx, ["🏆 <b>Kolleksionerlar</b>", ...(rows.length ? rows.slice(0, 10).map((r, i) =>
+    `${i + 1}. ${safeText(r.user.fullName)} — ${r.count} xil karta, ${r.sets} to‘plam`) : ["Hali kolleksiya yo‘q."])].join("\n"));
+});
+
+inGame("quests", async (ctx, [mode], { chatId, userId }) => {
+  const week = weekKey();
+  const events = await Feature.find({ chatId, userId, kind: "history", "data.week": week, "data.action": { $in: ["Tutildi", "Almashildi"] } }).lean();
+  const catches = new Set(events.filter((e) => e.data.action === "Tutildi").map((e) => e.data.detail));
+  const catalog = await getAllCards();
+  const quests = [
+    { id: "catch", name: "3 xil karta tut", progress: catches.size, goal: 3, coins: 120 },
+    { id: "trade", name: "Bitta karta almash", progress: events.filter((e) => e.data.action === "Almashildi").length, goal: 1, coins: 80 },
+    { id: "winter", name: "2 xil Christmas kartasini tut", progress: catalog.filter((c) => collectionOf(c) === "christmas" && catches.has(c.cardId)).length, goal: 2, coins: 100 },
+  ];
+  if (mode === "claim") {
+    const total = await runInTransaction(async (session) => {
+      let coins = 0;
+      for (const quest of quests) {
+        if (quest.progress < quest.goal) continue;
+        const result = await Feature.updateOne(playerKey(chatId, userId, "quest", `${week}:${quest.id}`), { $setOnInsert: { data: {} } }, { upsert: true, session });
+        if (result.upsertedCount) coins += quest.coins;
+      }
+      if (coins) await User.updateOne({ chatId, userId }, { $inc: { coins } }, { session });
+      return coins;
+    });
+    return ctx.reply(total ? `🎁 +${total} coin` : "Hozir olinadigan yangi mukofot yo‘q.");
+  }
+  await ctx.reply(["🎯 Haftalik topshiriqlar", ...quests.map((q) => `• ${q.name} (${Math.min(q.goal, q.progress)}/${q.goal}) · ${q.coins} coin`), "/quests claim"].join("\n"));
+});
+
+inGame("craft", async (ctx, [mode, id, rawCount], { chatId, userId }) => {
+  const key = playerKey(chatId, userId, "craft", "shards");
+  if (!["salvage", "make"].includes(mode)) {
+    const shards = (await Feature.findOne(key).lean())?.data?.shards ?? 0;
+    return ctx.reply(`🧩 Parchalar: ${shards}\n/craft salvage karta_id [son] (+5 parcha, bitta karta qoladi)\n/craft make karta_id (15–60 parcha)`);
+  }
+  const card = await getCardById((id || "").toLowerCase());
+  if (!card) return ctx.reply("Karta topilmadi. /cards");
+  const count = rawCount === undefined ? 1 : num(rawCount, 100);
+  if (mode === "salvage" && !count) return ctx.reply("Karta sonini 1–100 oralig‘ida yozing.");
+  const price = { common: 15, uncommon: 20, rare: 30, legendary: 45, limited: 60, mythic: 60 }[card.rarityKey] || 30;
+  const result = await runInTransaction(async (session) => {
+    const user = await User.findOne({ chatId, userId }).session(session);
+    if (!user) return null;
+    if (mode === "salvage") {
+      if (user.cards.filter((item) => item.cardId === card.cardId).length <= count) return null;
+      for (let i = 0; i < count; i++) removeOneCard(user, card.cardId);
+      await Feature.updateOne(key, { $inc: { "data.shards": count * 5 } }, { upsert: true, session });
+    } else {
+      const spent = await Feature.updateOne({ ...key, "data.shards": { $gte: price } }, { $inc: { "data.shards": -price } }, { session });
+      if (!spent.modifiedCount) return null;
+      user.cards.push(inventoryCard(card));
+    }
+    await user.save({ session });
+    await featureEvent(chatId, userId, mode === "make" ? "Yasaldi" : "Parchalandi", card.cardId, session);
+    return user;
+  });
+  if (!result) return ctx.reply(mode === "make" ? `Bu karta uchun ${price} parcha kerak.` : "Yetarli dublikat yo‘q. Bitta nusxa qolishi kerak.");
+  if (mode === "make") await checkAndGrantCollectionReward(result, chatId);
+  return ctx.reply(mode === "make" ? `🃏 ${card.name} yasaldi.` : `🧩 +${count * 5} parcha.`);
+});
+
+inGame("auction", async (ctx, [mode, id, rawPrice, rawMinutes], { chatId, userId }) => {
+  if (mode === "sell") {
+    const price = num(rawPrice);
+    const minutes = rawMinutes === undefined ? 15 : num(rawMinutes, 1440);
+    const card = await getCardById((id || "").toLowerCase());
+    if (!price || !minutes || !card) return ctx.reply("/auction sell karta_id narx [daqiqa]");
+    const auction = await runInTransaction(async (session) => {
+      const seller = await User.findOne({ chatId, userId }).session(session);
+      if (!seller || !removeOneCard(seller, card.cardId)) return null;
+      await seller.save({ session });
+      return new Feature({
+        ...groupKey(chatId, "auction", new mongoose.Types.ObjectId().toHexString()),
+        endsAt: new Date(Date.now() + minutes * 60000),
+        data: { status: "open", seller: userId, card: inventoryCard(card), price },
+      }).save({ session });
+    });
+    if (!auction) return ctx.reply("Bu karta senda yo‘q.");
+    await notifyWishlist(chatId, card.cardId, userId);
+    return ctx.reply(`🔨 Auksion ochildi\nID: ${auction.key}\n/auction bid ${auction.key} ${price}`);
+  }
+  if (mode === "bid") {
+    const price = num(rawPrice);
+    if (!price || !/^[a-f0-9]{24}$/.test(id ?? "")) return ctx.reply("/auction bid lot_id coin");
+    const result = await runInTransaction(async (session) => {
+      const auction = await Feature.findOne({ ...groupKey(chatId, "auction", id), "data.status": "open", endsAt: { $gt: new Date() } }).session(session);
+      if (!auction || auction.data.seller === userId) return "Faol lot topilmadi yoki lot o‘zingniki.";
+      const previous = auction.data.bidder;
+      const minimum = auction.data.price + (previous ? 1 : 0);
+      if (price < minimum) return `Eng kam taklif ${minimum} coin.`;
+      const cost = previous === userId ? price - auction.data.price : price;
+      const held = await User.updateOne({ chatId, userId, coins: { $gte: cost } }, { $inc: { coins: -cost } }, { session });
+      if (!held.modifiedCount) return "Coin yetarli emas.";
+      if (previous && previous !== userId) {
+        const refund = await User.updateOne({ chatId, userId: previous }, { $inc: { coins: auction.data.price } }, { session });
+        if (!refund.matchedCount) throw new Error("Oldingi taklif egasi topilmadi.");
+      }
+      auction.data = { ...auction.data, bidder: userId, price };
+      await auction.save({ session });
+      return `✅ ${price} coinlik taklif qabul qilindi.`;
+    });
+    return ctx.reply(result);
+  }
+  const rows = await Feature.find({ chatId, kind: "auction", "data.status": "open", endsAt: { $gt: new Date() } }).sort({ endsAt: 1 }).limit(10).lean();
+  await featureReply(ctx, ["🔨 <b>Auksion</b>", ...rows.map((r) =>
+    `• ${safeText(r.data.card.cardName)} · ${r.data.price} coin\n<code>/auction bid ${r.key} ${r.data.price + (r.data.bidder ? 1 : 0)}</code>`),
+    "/auction sell karta_id narx [daqiqa]"].join("\n"));
+});
+
+async function finishAuctions() {
+  const due = await Feature.find({ kind: "auction", "data.status": "open", endsAt: { $lte: new Date() } }).sort({ endsAt: 1 }).limit(50).lean();
+  for (const item of due) {
+    try {
+      const result = await runInTransaction(async (session) => {
+        const lot = await Feature.findOneAndUpdate(
+          { _id: item._id, "data.status": "open", endsAt: { $lte: new Date() } },
+          { $set: { "data.status": "closed" } }, { session, returnDocument: "after" }
+        );
+        if (!lot) return null;
+        const { seller, bidder, card, price } = lot.data;
+        const recipient = await User.findOneAndUpdate({ chatId: lot.chatId, userId: bidder ?? seller },
+          { $push: { cards: card } }, { session, returnDocument: "after" });
+        if (!recipient) throw new Error("Auksion oluvchisi topilmadi.");
+        if (bidder) {
+          const paid = await User.updateOne({ chatId: lot.chatId, userId: seller }, { $inc: { coins: price } }, { session });
+          if (!paid.matchedCount) throw new Error("Auksion sotuvchisi topilmadi.");
+          await featureEvent(lot.chatId, bidder, "Auksion xaridi", `${card.cardName} · −${price} coin`, session);
+          await featureEvent(lot.chatId, seller, "Auksion savdosi", `${card.cardName} · +${price} coin`, session);
+        }
+        return { recipient, card, bidder };
+      });
+      if (!result) continue;
+      await checkAndGrantCollectionReward(result.recipient, item.chatId);
+      await bot.telegram.sendMessage(item.chatId, `🔨 Auksion tugadi. ${result.card.cardName}: ${result.bidder ? result.recipient.fullName + " yutdi." : "karta egasiga qaytdi."}`);
+    } catch (err) { logError("auction:finish", err); }
+  }
+}
+
+inGame("secretsanta", async (ctx, [mode, id], { chatId, userId }) => {
+  const key = groupKey(chatId, "secretSanta", "event");
+  if (["open", "draw", "reveal"].includes(mode) && !await isGroupAdmin(ctx)) return ctx.reply("Bu amal guruh admini uchun.");
+  if (mode === "open") {
+    try {
+      await Feature.create({ ...key, data: { status: "joining", players: [], pairs: [], gifts: [] } });
+      return ctx.reply("🎅 Secret Santa ochildi! /secretsanta join");
+    } catch (err) {
+      if (err.code !== 11000) throw err;
+      const reset = await Feature.updateOne({ ...key, "data.status": "revealed" }, { $set: { data: { status: "joining", players: [], pairs: [], gifts: [] } } });
+      return ctx.reply(reset.modifiedCount ? "Yangi Secret Santa ochildi! /secretsanta join" : "Tadbir allaqachon ochiq.");
+    }
+  }
+  if (mode === "join") {
+    const result = await Feature.updateOne({ ...key, "data.status": "joining", "data.players.49": { $exists: false } }, { $addToSet: { "data.players": userId } });
+    return ctx.reply(result.matchedCount ? "Ro‘yxatga qo‘shilding. Natijani shaxsiy chatda /secretwho orqali ko‘rasan." : "Ro‘yxat yopiq yoki 50 o‘yinchi yig‘ilgan.");
+  }
+  if (mode === "draw") {
+    const event = await Feature.findOne({ ...key, "data.status": "joining" }).lean();
+    if (!event || event.data.players.length < 3) return ctx.reply("Kamida 3 kishi qo‘shilishi kerak.");
+    const ids = [...event.data.players];
+    for (let i = ids.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [ids[i], ids[j]] = [ids[j], ids[i]];
+    }
+    const pairs = ids.map((giver, i) => ({ giver, receiver: ids[(i + 1) % ids.length] }));
+    const draw = await Feature.updateOne({ _id: event._id, "data.status": "joining", "data.players": event.data.players }, { $set: { "data.status": "drawn", "data.pairs": pairs } });
+    return ctx.reply(draw.modifiedCount ? "🎁 Juftliklar tayyor. Botga shaxsiy chatda /secretwho yozing." : "Ro‘yxat o‘zgardi. Qaytadan /secretsanta draw yozing.");
+  }
+  if (mode === "gift") {
+    const card = await getCardById((id || "").toLowerCase());
+    if (!card) return ctx.reply("/secretsanta gift karta_id");
+    const gifted = await runInTransaction(async (session) => {
+      const event = await Feature.findOne({ ...key, "data.status": "drawn", "data.gifts.giver": { $ne: userId } }).session(session);
+      const pair = event?.data?.pairs.find((p) => p.giver === userId);
+      if (!pair) return null;
+      const sender = await User.findOne({ chatId, userId }).session(session);
+      if (!sender || !removeOneCard(sender, card.cardId)) return null;
+      await sender.save({ session });
+      await User.updateOne({ chatId, userId: pair.receiver },
+        { $setOnInsert: { fullName: `O‘yinchi ${pair.receiver}` }, $push: { cards: inventoryCard(card) } }, { session, upsert: true });
+      event.data = { ...event.data, gifts: [...event.data.gifts, { giver: userId, receiver: pair.receiver, card: card.name }] };
+      await event.save({ session });
+      await featureEvent(chatId, userId, "Secret Santa", card.name, session);
+      return pair.receiver;
+    });
+    if (!gifted) return ctx.reply("Sovg‘a berib bo‘lmadi. Kartani va tadbir holatini tekshir.");
+    try { await bot.telegram.sendMessage(gifted, `🎁 Secret Santa senga ${card.name} kartasini berdi!`); }
+    catch (err) { logError("secretSanta:notice", err); }
+    return ctx.reply("🎁 Yashirin sovg‘a topshirildi.");
+  }
+  if (mode === "reveal") {
+    const event = await Feature.findOneAndUpdate({ ...key, "data.status": "drawn" }, { $set: { "data.status": "revealed" } });
+    if (!event) return ctx.reply("Ochiladigan tadbir yo‘q.");
+    const users = await User.find({ chatId, userId: { $in: event.data.players } }).lean();
+    const names = new Map(users.map((u) => [u.userId, u.fullName]));
+    return featureReply(ctx, ["🎄 <b>Secret Santa sovg‘alari</b>", ...event.data.gifts.map((gift) =>
+      `• ${safeText(names.get(gift.giver) || gift.giver)} → ${safeText(names.get(gift.receiver) || gift.receiver)} · ${safeText(gift.card)}`),
+      ...(!event.data.gifts.length ? ["Bu tadbirda sovg‘a berilmadi."] : [])].join("\n"));
+  }
+  return ctx.reply("🎅 /secretsanta join\n/secretsanta gift karta_id\nAdmin: /secretsanta open · draw · reveal");
+});
+
+bot.command("secretwho", async (ctx) => {
+  if (ctx.chat?.type !== "private") return ctx.reply("Juftlikni ko‘rish uchun botga shaxsiy chatda /secretwho yoz.");
+  const events = await Feature.find({ kind: "secretSanta", "data.status": "drawn", "data.pairs.giver": ctx.from.id }).lean();
+  if (!events.length) return ctx.reply("Faol juftliging yo‘q.");
+  for (const event of events) {
+    const pair = event.data.pairs.find((p) => p.giver === ctx.from.id);
+    const [member, group] = await Promise.all([
+      User.findOne({ chatId: event.chatId, userId: pair.receiver }).lean(),
+      ChatCounter.findOne({ chatId: event.chatId }).lean(),
+    ]);
+    let name = member?.fullName;
+    if (!name) {
+      try { name = getFullName((await ctx.telegram.getChatMember(event.chatId, pair.receiver)).user); }
+      catch (err) { logError("secretSanta:member", err); }
+    }
+    await ctx.reply(`🎁 ${group?.title ?? event.chatId}\nSovg‘a oluvchi: ${name ?? pair.receiver}\nGuruhda /secretsanta gift karta_id yoz.`);
+  }
+});
+
+inGame("snowstorm", async (ctx, [mode], { chatId }) => {
+  const key = groupKey(chatId, "snowstorm", "event");
+  if (mode === "start") {
+    if (!await isGroupAdmin(ctx)) return ctx.reply("Tadbirni guruh admini boshlaydi.");
+    try {
+      await Feature.updateOne({ ...key, endsAt: { $lte: new Date() } },
+        { $set: { endsAt: new Date(Date.now() + 600000) } }, { upsert: true });
+      return ctx.reply("❄️ Qor bo‘roni boshlandi! 10 daqiqa davomida kartalar tezroq chiqadi.");
+    } catch (err) {
+      if (err.code === 11000) return ctx.reply("Qor bo‘roni allaqachon davom etyapti.");
+      throw err;
+    }
+  }
+  const current = await Feature.findOne({ ...key, endsAt: { $gt: new Date() } }).lean();
+  return ctx.reply(current ? `❄️ Qor bo‘roniga ${Math.ceil((+current.endsAt - Date.now()) / 60000)} daqiqa qoldi.` : "Qor bo‘roni faol emas. Admin: /snowstorm start");
+});
+
+inGame("quiz", async (ctx, [mode, ...args], { chatId, userId }) => {
+  const key = groupKey(chatId, "quiz", "event");
+  if (mode === "start") {
+    if (!await isGroupAdmin(ctx)) return ctx.reply("Viktorinani guruh admini boshlaydi.");
+    const catalog = await getAllCards();
+    const card = randomItem(catalog.filter((c) => collectionOf(c) === "anime"));
+    if (!card) return ctx.reply("Anime kartasi topilmadi.");
+    const letters = [...String(card.name)];
+    const masked = letters.map((ch, i) => i === 0 || !/\p{L}/u.test(ch) ? ch : "＿").join("");
+    try {
+      await Feature.updateOne({ ...key, endsAt: { $lte: new Date() } },
+        { $set: { data: { cardId: card.cardId, answers: [card.name, card.grabName].map(normalizeAnswer) }, endsAt: new Date(Date.now() + 120000) } },
+        { upsert: true });
+    } catch (err) {
+      if (err.code === 11000) return ctx.reply("Viktorina davom etyapti.");
+      throw err;
+    }
+    return ctx.reply(`🧩 Bu kim? ${masked}\nTuri: ${card.rarityLabel}\n/quiz guess ism`);
+  }
+  if (mode !== "guess" || !args.length) return ctx.reply("/quiz guess ism · Admin: /quiz start");
+  const won = await runInTransaction(async (session) => {
+    const quiz = await Feature.findOneAndUpdate({ ...key, endsAt: { $gt: new Date() }, "data.answers": normalizeAnswer(args.join(" ")) },
+      { $set: { endsAt: new Date(0) } }, { session });
+    if (!quiz) return null;
+    await User.updateOne({ chatId, userId }, { $set: { fullName: getFullName(ctx.from) }, $inc: { coins: 50 } }, { upsert: true, session });
+    await featureEvent(chatId, userId, "Viktorina", "+50 coin", session);
+    return quiz.data.cardId;
+  });
+  if (!won) return ctx.reply("Javob noto‘g‘ri yoki viktorina tugagan.");
+  const card = await getCardById(won);
+  await ctx.reply(`✅ To‘g‘ri! ${card?.name ?? won}. +50 coin.`);
+  if (card) await sendCollectionPhotos(ctx, [card]);
+});
+
+const grinchRiddles = [
+  { question: "Osmondan tushaman, kaftda suvga aylanaman. Men nimaman?", answers: ["qor", "qor parchasi"] },
+  { question: "Qishda ham yashilman, bayramda chiroqlar bilan bezatilaman. Men nimaman?", answers: ["archa", "yangi yil archasi"] },
+  { question: "Meni qutiga solib, lenta bilan bog‘lashadi. Bayramda meni berishadi. Men nimaman?", answers: ["sovg‘a", "sovg'a", "sovga"] },
+];
+inGame("grinch", async (ctx, [mode, ...args], { chatId, userId }) => {
+  const key = groupKey(chatId, "grinch", "event");
+  if (mode === "start") {
+    if (!await isGroupAdmin(ctx)) return ctx.reply("Tadbirni guruh admini boshlaydi.");
+    const reward = await getCardById((args[0] || "").toLowerCase());
+    if (!reward) return ctx.reply("/grinch start mukofot_karta_id");
+    try {
+      await Feature.updateOne({ ...key, endsAt: { $lte: new Date() } },
+        { $set: { data: { step: 0, solvers: [], reward: inventoryCard(reward) }, endsAt: new Date(Date.now() + 600000) } }, { upsert: true });
+    } catch (err) {
+      if (err.code === 11000) return ctx.reply("Tadbir allaqachon faol.");
+      throw err;
+    }
+    return ctx.reply(`🎄 Grinch sovg‘alarni yashirdi!\n1/3 · ${grinchRiddles[0].question}\n/grinch answer javob`);
+  }
+  if (mode !== "answer" || !args.length) return ctx.reply("/grinch answer javob · Admin: /grinch start karta_id");
+  const result = await runInTransaction(async (session) => {
+    const event = await Feature.findOne({ ...key, endsAt: { $gt: new Date() } }).session(session);
+    const riddle = grinchRiddles[event?.data.step];
+    if (!riddle?.answers.includes(normalizeAnswer(args.join(" ")))) return null;
+    const solvers = [...new Set([...event.data.solvers, userId])];
+    const step = event.data.step + 1;
+    event.data = { ...event.data, step, solvers };
+    await User.updateOne({ chatId, userId }, { $set: { fullName: getFullName(ctx.from) } }, { upsert: true, session });
+    if (step === grinchRiddles.length) {
+      event.endsAt = new Date(0);
+      await User.updateMany({ chatId, userId: { $in: solvers } }, { $push: { cards: event.data.reward } }, { session });
+    }
+    await event.save({ session });
+    return event.data;
+  });
+  if (!result) return ctx.reply("Javob noto‘g‘ri yoki tadbir tugagan.");
+  const next = grinchRiddles[result.step];
+  if (next) return ctx.reply(`✅ ${result.step + 1}/3 · ${next.question}\n/grinch answer javob`);
+  return ctx.reply(`🎁 Sandıq ochildi! Topishmoq yechgan ${result.solvers.length} o‘yinchi ${result.reward.cardName} kartasini oldi.`);
+});
+
+inGame("favorite", async (ctx, [id], { chatId, userId }) => {
+  const key = playerKey(chatId, userId, "favorite", "cover");
+  if (id === "clear") {
+    await Feature.deleteOne(key);
+    return ctx.reply("Sevimli karta olib tashlandi.");
+  }
+  if (!id) return ctx.reply("Profil muqovasini tanlash: /favorite karta_id\nBekor qilish: /favorite clear");
+  const cardId = id.toLowerCase();
+  const owned = await User.exists({ chatId, userId, "cards.cardId": cardId });
+  const card = owned && await getCardById(cardId);
+  if (!card?.photoFileId) return ctx.reply("O‘zingizdagi rasmi bor kartaning ID sini yozing. /cards");
+  await Feature.updateOne(key, { $set: { data: { cardId } } }, { upsert: true });
+  return ctx.reply("⭐ " + card.name + " profil muqovasi bo‘ldi. /christmas");
+});
+
+inGame("findcard", async (ctx, args, { chatId, userId }) => {
+  const query = normalizeAnswer(args.join(" "));
+  if (!query) return ctx.reply("Karta izlash: /findcard ism");
+  const [catalog, user] = await Promise.all([getAllCards(), User.findOne({ chatId, userId }).select("cards.cardId").lean()]);
+  const owned = new Set((user?.cards || []).map((item) => item.cardId));
+  const found = catalog.filter((card) => [card.name, card.cardId, card.grabName].some((value) => normalizeAnswer(value).includes(query)));
+  if (!found.length) return ctx.reply("Mos karta topilmadi.");
+  const lines = found.slice(0, 10).map((card) => (owned.has(card.cardId) ? "✅ " : "▫️ ") +
+    safeText(card.name) + " · <code>" + safeText(card.cardId) + "</code> · " + safeText(card.rarityLabel));
+  return featureReply(ctx, ["🔎 Topilgan kartalar: " + found.length, ...lines].join("\n"));
+});
+
+bot.command("gamehelp", (ctx) => ctx.reply([
+  "🎄 Christmas Games",
+  "/christmas · Rasmli profil", "/favorite · Profil muqovasi", "/findcard · Karta qidirish", "/catch · Kartani tutish", "/album all · Kolleksiya", "/quests · Haftalik topshiriqlar",
+  "/collectors · Kolleksionerlar", "/craft · Dublikatlarni ishlatish",
+  "/wishlist · Istaklar", "/showcase · Sevimli kartalar", "/history · Amallar",
+  "/auction · Auksion", "/secretsanta · Yashirin sovg‘a", "/quiz · Bu kim?",
+  "/snowstorm · Qor bo‘roni", "/grinch · Uch topishmoq", "/rules · Asosiy qoidalar",
+].join("\n")));
+
 async function startBot() {
   try {
     await mongoose.connect(MONGO_URL);
-    await Promise.all([ActiveSpawn.createIndexes(), User.createIndexes(), ChatCounter.createIndexes(), GameConfig.init()]);
+    await Promise.all([ActiveSpawn.createIndexes(), User.createIndexes(), ChatCounter.createIndexes(), GameConfig.init(), Feature.createIndexes()]);
     await getConfig();
     await registerBotCommands();
     console.log("MongoDB bazasiga muvaffaqiyatli ulandi!");
@@ -2675,6 +3223,9 @@ async function startBot() {
     // Aktiv spawnlarni bot ishga tushishidan OLDIN tiklaymiz —
     // aks holda birinchi xabarlarda spawn ikki marta yaratilishi mumkin.
     await restoreActiveSpawns();
+    cron.schedule("* * * * *", async () => {
+      try { await finishAuctions(); } catch (err) { logError("auction:cron", err); }
+    });
     await bot.launch({}, () => {
       ready = true;
       console.log("Christmas Games boti Telegramga ulandi.");
