@@ -1,4 +1,5 @@
 import "dotenv/config";
+import http from "node:http";
 import { Telegraf, Markup } from "telegraf";
 import mongoose from "mongoose";
 import cron from "node-cron";
@@ -7,11 +8,31 @@ const BOT_TOKEN = process.env.BOT_TOKEN;
 const ADMIN_ID = Number(process.env.ADMIN_ID);
 const CHANNEL_ID = process.env.CHANNEL_ID ? Number(process.env.CHANNEL_ID) : null;
 const MONGO_URL = process.env.MONGO_URL;
+const PORT = Number(process.env.PORT) || 3000;
 
 if (!BOT_TOKEN || !MONGO_URL) {
   console.error("Xatolik: .env faylida BOT_TOKEN yoki MONGO_URL ko‘rsatilmagan!");
   process.exit(1);
 }
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/health" || req.url === "/") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ status: "ok", service: "christmas-games-bot" }));
+    return;
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Not Found");
+});
+
+server.on("error", (err) => {
+  console.error("[httpServer]", err?.message || String(err));
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`HTTP server ${PORT} portda ishga tushdi!`);
+});
 
 const bot = new Telegraf(BOT_TOKEN);
 
@@ -2672,5 +2693,12 @@ async function startBot() {
 
 startBot();
 
-process.once("SIGINT", () => bot.stop("SIGINT"));
-process.once("SIGTERM", () => bot.stop("SIGTERM"));
+function shutdown(signal) {
+  bot.stop(signal);
+  server.close(() => {
+    process.exit(0);
+  });
+}
+
+process.once("SIGINT", () => shutdown("SIGINT"));
+process.once("SIGTERM", () => shutdown("SIGTERM"));
