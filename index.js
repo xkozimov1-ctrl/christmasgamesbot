@@ -209,7 +209,6 @@ const MarketListing = mongoose.model("MarketListing", marketListingSchema);
 const GameConfig = mongoose.model("GameConfig", gameConfigSchema);
 
 // --- XOTIRA HOLATLARI ---
-const messageStreaks = new Map();
 const activeSpawns = new Map(); // chatId -> { card, messageId, timer }
 const adminStates = new Map(); // adminUserId -> { step, data }
 const recentErrors = [];
@@ -510,7 +509,7 @@ async function triggerSpawnInChat(chatId, customCard = null) {
     `✨ Turi: <b>${escapeHtml(card.rarityLabel)}</b>\n` +
     `⏳ Vaqt: <b>7 daqiqa</b>\n\n` +
     `Karta ismini topib tutib olish uchun yozing:\n` +
-    `<code>/catch &lt;ism&gt;</code>`;
+    `<code>/santa &lt;ism&gt;</code>`;
 
   try {
     const sent = card.photoFileId
@@ -619,7 +618,11 @@ bot.command("setspawn", async (ctx) => {
   }
 
   if (raw.toLowerCase() === "reset") {
-    await ChatCounter.updateOne({ chatId: ctx.chat.id }, { $set: { customSpawnEvery: null, spawnCount: 0 } });
+    counter.customSpawnEvery = null;
+    const claimed = await ChatCounter.updateOne(
+      { chatId, paused: false, spawnCount: { $gte: effectiveSpawnEvery } },
+      { $inc: { spawnCount: -effectiveSpawnEvery } }
+    );
     const cfg = await getConfig();
     return ctx.reply(`♻️ Guruh spawn oralig‘i global qiymatga qaytarildi: <b>${cfg.spawnEvery} xabar</b>.`, {
       parse_mode: "HTML",
@@ -644,7 +647,7 @@ bot.command("setspawn", async (ctx) => {
 });
 
 // --- KARTANI /santa <ism> ORQALI TUTIB OLISH VA PROFILGA QO'SHISH ---
-bot.command(["santa", "catch", "guess"], async (ctx) => {
+bot.command(["santa", "catch"], async (ctx) => {
   if (!isGroupChat(ctx)) {
     return ctx.reply("Bu buyruq guruh ichida ishlaydi!");
   }
@@ -710,13 +713,11 @@ bot.command(["santa", "catch", "guess"], async (ctx) => {
   }
   if (!updatedUser) return ctx.reply("Bu karta allaqachon tutib olindi yoki vaqti tugadi.");
 
-  const elapsed = Math.max(0, Math.floor((Date.now() - (+active.expiresAt - SPAWN_TIMEOUT_MS)) / 1000));
   await ctx.reply(
     `🎉 Tabriklaymiz! <b>${escapeHtml(fullName)}</b> kartani birinchi bo‘lib tutib oldi va profiliga qo‘shildi!\n\n` +
       `🃏 Qahramon: <b>${escapeHtml(spawnedCard.name)}</b>\n` +
       `✨ Turi: <b>${escapeHtml(spawnedCard.rarityLabel)}</b>\n` +
       `💰 Tutish bonusi: <b>+${catchBonus} coin</b> (Balans: <b>${updatedUser.coins}</b>)\n` +
-      `⏱ Tutish vaqti: <b>${elapsed} soniya</b>\n` +
       `🎄 Profilni ko‘rish: <code>/christmas</code>`,
     { parse_mode: "HTML" }
   );
@@ -2521,21 +2522,18 @@ bot.on("message", async (ctx, next) => {
     }
   }
 
-  // Faqat o‘yin guruhidagi oddiy xabarlarni sanaymiz.
-  if (!isGroupChat(ctx) || !ctx.from || ctx.from.is_bot) return next();
-  if ((ctx.message.entities || ctx.message.caption_entities || []).some(
-    (entity) => entity.type === "bot_command" && entity.offset === 0
-  )) return next();
+  // Guruhdagi xabarlarni kuzatish
+  if (!isGroupChat(ctx)) {
+    return next();
+  }
+  if (!ctx.from || ctx.from.is_bot) {
+    return next();
+  }
 
   const chatId = ctx.chat.id;
   const chatTitle = ctx.chat.title || "Guruh";
   const userId = ctx.from.id;
   const fullName = getFullName(ctx.from);
-  const now = Date.now();
-  const last = messageStreaks.get(chatId);
-  const streak = last?.userId === userId && now - last.at < 30000 ? last.count + 1 : 1;
-  messageStreaks.set(chatId, { userId, at: now, count: streak });
-  if (streak >= 10) return next();
 
   await User.findOneAndUpdate(
     { userId, chatId },
@@ -2574,19 +2572,18 @@ bot.on("message", async (ctx, next) => {
   const effectiveSpawnEvery = snowstorm ? Math.max(1, Math.ceil(interval / 2)) : interval;
 
   if (!hasActiveSpawn && counter.spawnCount >= effectiveSpawnEvery) {
-    const claimed = await ChatCounter.updateOne(
-      { chatId, paused: false, botActive: true, spawnCount: { $gte: effectiveSpawnEvery } },
-      { $inc: { spawnCount: -effectiveSpawnEvery } }
-    );
-    if (claimed.modifiedCount) {
-      try {
+    counter.spawnCount = 0;
+    await counter.save();
+
+    try {
+      if (claimed.modifiedCount) {
         const seasonal = snowstorm && Math.random() < 0.25
           ? randomItem((await getAllCards()).filter((card) => collectionOf(card) === "christmas" && card.rarityKey === "limited"))
           : null;
         await triggerSpawnInChat(chatId, seasonal || null);
-      } catch (err) {
-        logError("autoSpawn", err);
       }
+    } catch (err) {
+      logError("autoSpawn", err);
     }
   }
 
@@ -2691,7 +2688,6 @@ async function registerBotCommands() {
     await bot.telegram.setMyCommands([
       { command: "favorite", description: "Profil muqovasini tanlash" },
       { command: "findcard", description: "Katalogdan karta qidirish" },
-      { command: "spawnstatus", description: "Keyingi karta holati" },
       { command: "gamehelp", description: "Barcha o‘yin buyruqlari" },
       { command: "album", description: "Kolleksiya albomi" },
       { command: "quests", description: "Haftalik topshiriqlar" },
@@ -3180,28 +3176,6 @@ inGame("grinch", async (ctx, [mode, ...args], { chatId, userId }) => {
   return ctx.reply(`🎁 Sandıq ochildi! Topishmoq yechgan ${result.solvers.length} o‘yinchi ${result.reward.cardName} kartasini oldi.`);
 });
 
-inGame("spawnstatus", async (ctx, _, { chatId }) => {
-  const now = new Date();
-  const [active, counter, cfg, storm] = await Promise.all([
-    ActiveSpawn.findOne({ chatId, expiresAt: { $gt: now } }).lean(),
-    ChatCounter.findOne({ chatId }).lean(),
-    getConfig(),
-    Feature.exists({ ...groupKey(chatId, "snowstorm", "event"), endsAt: { $gt: now } }),
-  ]);
-  if (active) {
-    if (!active.messageId) return ctx.reply("❄️ Karta yuborilmoqda.");
-    const seconds = Math.max(0, Math.ceil((+active.expiresAt - Date.now()) / 1000));
-    return ctx.reply("❄️ Faol kartaga " + seconds + " soniya qoldi. /catch ism");
-  }
-  if (counter?.paused) return ctx.reply("Guruhda avtomatik spawn pauzada.");
-  const interval = getEffectiveSpawnEvery(cfg, counter);
-  const goal = storm ? Math.max(1, Math.ceil(interval / 2)) : interval;
-  const remaining = Math.max(0, goal - (counter?.spawnCount ?? 0));
-  return ctx.reply(remaining
-    ? "❄️ Keyingi kartagacha " + remaining + " ta oddiy xabar qoldi."
-    : "❄️ Spawn chegarasiga yetildi. Keyingi oddiy xabarda bot kartani chiqarishga urinadi.");
-});
-
 inGame("favorite", async (ctx, [id], { chatId, userId }) => {
   const key = playerKey(chatId, userId, "favorite", "cover");
   if (id === "clear") {
@@ -3231,7 +3205,7 @@ inGame("findcard", async (ctx, args, { chatId, userId }) => {
 
 bot.command("gamehelp", (ctx) => ctx.reply([
   "🎄 Christmas Games",
-  "/christmas · Rasmli profil", "/favorite · Profil muqovasi", "/findcard · Karta qidirish", "/catch · Kartani tutish", "/spawnstatus · Keyingi karta", "/album all · Kolleksiya", "/quests · Haftalik topshiriqlar",
+  "/christmas · Rasmli profil", "/favorite · Profil muqovasi", "/findcard · Karta qidirish", "/catch · Kartani tutish", "/album all · Kolleksiya", "/quests · Haftalik topshiriqlar",
   "/collectors · Kolleksionerlar", "/craft · Dublikatlarni ishlatish",
   "/wishlist · Istaklar", "/showcase · Sevimli kartalar", "/history · Amallar",
   "/auction · Auksion", "/secretsanta · Yashirin sovg‘a", "/quiz · Bu kim?",
