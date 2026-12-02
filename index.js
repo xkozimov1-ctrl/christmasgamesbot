@@ -1169,9 +1169,9 @@ bot.command("christmas", async (ctx) => {
   const coins = user ? user.coins : 0;
   const msgs = user ? user.dailyMsgs : 0;
 
+  const grouped = new Map();
   let cardsText = "Hali kartalaringiz yo‘q.";
   if (user && user.cards.length > 0) {
-    const grouped = new Map();
     for (const c of user.cards) {
       const key = c.cardId;
       if (!grouped.has(key)) {
@@ -1198,6 +1198,56 @@ bot.command("christmas", async (ctx) => {
       `🃏 <b>Sizning kartalaringiz:</b>\n${cardsText}`,
     { parse_mode: "HTML" }
   );
+  if (!grouped.size) return;
+
+  const catalog = await CardModel.find({
+    cardId: { $in: [...grouped.keys()] },
+    photoFileId: { $type: "string", $ne: "" },
+  }).select("cardId photoFileId").lean();
+  const images = new Map(catalog.map((card) => [card.cardId, card.photoFileId]));
+  const photos = [];
+  for (const card of grouped.values()) {
+    const media = images.get(card.id);
+    if (!media) continue;
+    const name = String(card.name || card.id).slice(0, 150);
+    const rarity = String(card.rarity || "").slice(0, 80);
+    photos.push({
+      type: "photo",
+      media,
+      caption: `🃏 ${name} · ${card.count} ta${rarity ? ` · ${rarity}` : ""}`,
+    });
+  }
+
+  let failed = 0;
+  async function sendPhoto(photo) {
+    try {
+      await ctx.replyWithPhoto(photo.media, { caption: photo.caption });
+    } catch (err) {
+      failed += 1;
+      logError("christmas:photo", err);
+    }
+  }
+
+  for (let offset = 0; offset < photos.length; offset += 10) {
+    const album = photos.slice(offset, offset + 10);
+    if (album.length === 1) {
+      await sendPhoto(album[0]);
+      continue;
+    }
+
+    try {
+      await ctx.replyWithMediaGroup(album);
+    } catch (err) {
+      logError("christmas:album", err);
+      if ((err.response?.error_code ?? err.code) === 400) {
+        for (const photo of album) await sendPhoto(photo);
+      } else {
+        failed += album.length;
+      }
+    }
+  }
+
+  if (failed) await ctx.reply("Ayrim karta rasmlarini yuborib bo‘lmadi. Ular profil ro‘yxatida turibdi.");
 });
 
 // --- DO'KON (/shop) ---
