@@ -1155,99 +1155,128 @@ bot.start(async (ctx) => {
   );
 });
 
-// Profil faqat /christmas orqali ochiladi
-bot.command("christmas", async (ctx) => {
-  if (ctx.chat.type === "private") {
-    return ctx.reply("Bu buyruqni o‘yin o‘ynalayotgan guruh ichida yozing!");
-  }
+const PROFILE_PAGE_SIZE = 6;
 
-  const user = await User.findOne({
-    userId: ctx.from.id,
-    chatId: ctx.chat.id,
-  });
-
-  const coins = user ? user.coins : 0;
-  const msgs = user ? user.dailyMsgs : 0;
-
+async function loadChristmasProfile(ctx, ownerId, requestedPage, selectedCard) {
+  const user = await User.findOne({ userId: ownerId, chatId: ctx.chat.id }).lean();
   const grouped = new Map();
-  let cardsText = "Hali kartalaringiz yo‘q.";
-  if (user && user.cards.length > 0) {
-    for (const c of user.cards) {
-      const key = c.cardId;
-      if (!grouped.has(key)) {
-        grouped.set(key, { id: c.cardId, name: c.cardName, rarity: c.rarity, count: 0 });
-      }
-      grouped.get(key).count += 1;
-    }
-
-    cardsText = Array.from(grouped.values())
-      .map(
-        (item) =>
-          `• ${escapeHtml(item.name)} (<code>${escapeHtml(item.id)}</code>) [${escapeHtml(item.rarity)}] — <b>${item.count} ta</b>`
-      )
-      .join("\n");
+  for (const owned of user?.cards ?? []) {
+    const item = grouped.get(owned.cardId) ?? {
+      id: owned.cardId,
+      name: owned.cardName || owned.cardId,
+      rarity: owned.rarity,
+      count: 0,
+    };
+    item.count += 1;
+    grouped.set(item.id, item);
   }
 
-  // Kartalar ko‘p bo‘lsa matn 4096 belgidan oshadi — bo‘lib yuboramiz.
-  await replyLong(
-    ctx,
-    `🎄 <b>Rojdestvo Profili</b>\n\n` +
-      `🎅 <b>O‘yinchi:</b> ${escapeHtml(getFullName(ctx.from))}\n` +
-      `💰 <b>Coinlar:</b> ${coins}\n` +
-      `💬 <b>Bugungi xabarlar:</b> ${msgs} ta\n\n` +
-      `🃏 <b>Sizning kartalaringiz:</b>\n${cardsText}`,
-    { parse_mode: "HTML" }
-  );
-  if (!grouped.size) return;
-
-  const catalog = await CardModel.find({
-    cardId: { $in: [...grouped.keys()] },
+  const cards = [...grouped.values()];
+  const pages = Math.max(1, Math.ceil(cards.length / PROFILE_PAGE_SIZE));
+  const page = Math.min(requestedPage, pages - 1);
+  const first = page * PROFILE_PAGE_SIZE;
+  const visible = cards.slice(first, first + PROFILE_PAGE_SIZE);
+  const photos = await CardModel.find({
+    cardId: { $in: visible.map((item) => item.id) },
     photoFileId: { $type: "string", $ne: "" },
   }).select("cardId photoFileId").lean();
-  const images = new Map(catalog.map((card) => [card.cardId, card.photoFileId]));
-  const photos = [];
-  for (const card of grouped.values()) {
-    const media = images.get(card.id);
-    if (!media) continue;
-    const name = String(card.name || card.id).slice(0, 150);
-    const rarity = String(card.rarity || "").slice(0, 80);
-    photos.push({
-      type: "photo",
-      media,
-      caption: `🃏 ${name} · ${card.count} ta${rarity ? ` · ${rarity}` : ""}`,
-    });
-  }
+  const images = new Map(photos.map((card) => [card.cardId, card.photoFileId]));
+  const chosen = visible[selectedCard];
+  const cover = chosen && images.has(chosen.id) ? chosen : visible.find((item) => images.has(item.id));
 
-  let failed = 0;
-  async function sendPhoto(photo) {
+  const title = escapeHtml(String(user?.fullName || getFullName(ctx.from)).slice(0, 60));
+  const lines = [
+    `🎄 <b>${title} · Rojdestvo profili</b>`,
+    `💰 ${user?.coins ?? 0} coin · 💬 ${user?.dailyMsgs ?? 0} xabar · 🃏 ${cards.length} xil karta`,
+    "",
+    ...visible.map((item, i) => {
+      const name = escapeHtml(String(item.name).slice(0, 65));
+      const rarity = item.rarity ? ` · ${escapeHtml(String(item.rarity).slice(0, 34))}` : "";
+      return `${cover?.id === item.id ? "❄️" : "•"} ${first + i + 1}. <b>${name}</b> ×${item.count}${rarity}`;
+    }),
+  ];
+  if (!visible.length) lines.push("Hali kartalaringiz yo‘q.");
+  else if (!cover) lines.push("Bu sahifadagi kartalarning rasmi mavjud emas.");
+
+  const noop = `cgpf:${ownerId}:page`;
+  const nav = [
+    Markup.button.callback("⬅️", page > 0 ? `cgpf:${ownerId}:${page - 1}` : noop),
+    Markup.button.callback(`${page + 1}/${pages}`, noop),
+    Markup.button.callback("➡️", page + 1 < pages ? `cgpf:${ownerId}:${page + 1}` : noop),
+  ];
+  const cardButtons = visible.flatMap((item, i) =>
+    images.has(item.id)
+      ? [Markup.button.callback(`${cover?.id === item.id ? "❄️ " : ""}${first + i + 1}`, `cgpf:${ownerId}:${page}:${i}`)]
+      : []
+  );
+  const rows = [];
+  if (cardButtons.length > 1) rows.push(cardButtons);
+  if (pages > 1) rows.push(nav);
+  return {
+    photo: cover && images.get(cover.id),
+    caption: lines.join("\n"),
+    options: { parse_mode: "HTML", ...Markup.inlineKeyboard(rows) },
+  };
+}
+
+async function sendChristmasProfile(ctx, profile) {
+  if (profile.photo) {
     try {
-      await ctx.replyWithPhoto(photo.media, { caption: photo.caption });
+      return await ctx.replyWithPhoto(profile.photo, { ...profile.options, caption: profile.caption });
     } catch (err) {
-      failed += 1;
-      logError("christmas:photo", err);
+      if ((err.response?.error_code ?? err.code) !== 400) throw err;
+      logError("christmas:profilePhoto", err);
     }
   }
+  return ctx.reply(profile.caption, profile.options);
+}
 
-  for (let offset = 0; offset < photos.length; offset += 10) {
-    const album = photos.slice(offset, offset + 10);
-    if (album.length === 1) {
-      await sendPhoto(album[0]);
-      continue;
-    }
+bot.command("christmas", async (ctx) => {
+  if (!isGroupChat(ctx)) {
+    return ctx.reply("Bu buyruqni o‘yin o‘ynalayotgan guruh ichida yozing!");
+  }
+  if (!ctx.from || ctx.from.is_bot) return;
+  const profile = await loadChristmasProfile(ctx, ctx.from.id, 0);
+  await sendChristmasProfile(ctx, profile);
+});
 
-    try {
-      await ctx.replyWithMediaGroup(album);
-    } catch (err) {
-      logError("christmas:album", err);
-      if ((err.response?.error_code ?? err.code) === 400) {
-        for (const photo of album) await sendPhoto(photo);
-      } else {
-        failed += album.length;
-      }
-    }
+bot.action(/^cgpf:(\d+):(page|\d+)(?::([0-5]))?$/, async (ctx) => {
+  const ownerId = Number(ctx.match[1]);
+  if (ctx.from?.id !== ownerId) {
+    return ctx.answerCbQuery("O‘z profilingizni /christmas orqali oching.");
   }
 
-  if (failed) await ctx.reply("Ayrim karta rasmlarini yuborib bo‘lmadi. Ular profil ro‘yxatida turibdi.");
+  await ctx.answerCbQuery();
+  if (ctx.match[2] === "page" || !isGroupChat(ctx)) return;
+
+  const profile = await loadChristmasProfile(ctx, ownerId, Number(ctx.match[2]), Number(ctx.match[3]));
+  const message = ctx.callbackQuery.message;
+  const hadPhoto = Boolean(message?.photo?.length);
+  try {
+    if (hadPhoto && profile.photo) {
+      await ctx.editMessageMedia(
+        { type: "photo", media: profile.photo, caption: profile.caption, parse_mode: "HTML" },
+        { reply_markup: profile.options.reply_markup }
+      );
+      return;
+    }
+    if (!hadPhoto && !profile.photo) {
+      await ctx.editMessageText(profile.caption, profile.options);
+      return;
+    }
+  } catch (err) {
+    if (/message is not modified/i.test(err.description || err.message)) return;
+    if ((err.response?.error_code ?? err.code) !== 400) throw err;
+    logError("christmas:editProfile", err);
+  }
+
+  // Telegram requires a replacement message when switching between text and photo.
+  await sendChristmasProfile(ctx, profile);
+  try {
+    await ctx.deleteMessage();
+  } catch (err) {
+    logError("christmas:deletePreviousPage", err);
+  }
 });
 
 // --- DO'KON (/shop) ---
