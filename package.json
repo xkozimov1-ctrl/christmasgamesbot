@@ -1,15 +1,7 @@
 {
-  "name": "christmas-games-bot",
-  "version": "1.0.0",
-  "type": "module",
-  "main": "index.js",
-  "scripts": {
-    "start": "node index.js"
-  },
-  "dependencies": {
-    "dotenv": "^16.4.5",
-    "mongoose": "^8.8.0",
-    "node-cron": "^3.0.3",
-    "telegraf": "^4.16.3"
-  }
+  "name": "christmas-games-bot", "version": "2.0.0", "private": true,
+  "type": "module", "engines": { "node": ">=22" },
+  "scripts": { "start": "node index.js", "test": "node --test test/*.test.js", "test:integration": "node --test test/integration/*.test.js", "migrate": "node scripts/migrate.js", "check": "node --check index.js && node --check src/bot.js && node --check src/store.js" },
+  "dependencies": { "dotenv": "16.4.7", "mongodb": "6.12.0", "telegraf": "4.16.3" },
+  "devDependencies": { "mongodb-memory-server": "10.1.4" }
 }
